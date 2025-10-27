@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+pydantic
+python-dotenv
+requests
+SQLAlchemy>=1.4
+psycopg2-binary   # for PostgreSQL
+pymysql           # for MySQL
