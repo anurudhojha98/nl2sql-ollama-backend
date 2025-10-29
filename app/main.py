@@ -10,7 +10,7 @@ Run:
   uvicorn app.main:app --reload --port 8000
 """
 
-import os
+import os, uuid
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from app.schemas import (
@@ -19,7 +19,7 @@ from app.schemas import (
     AskRequest, AskResponse
 )
 from app.ai import generate_text
-from app.db import execute_sql,  create_chat_session, save_message, get_chat_history,get_chat_sessions
+from app.db import execute_sql,  create_chat_session, save_message, get_chat_history,get_chat_sessions, update_chat_feedback, delete_session
 from app.utils import build_sql_generation_prompt,build_sql_generation_prompt1, build_summary_prompt,build_summary_prompt1
 import logging
 from fastapi.responses import StreamingResponse
@@ -572,11 +572,12 @@ async def ask_stream(req: dict):
                     memory_context = "\n".join(
                         [f"{m['role']}: {m['content']}" for m in past_messages]
                     )
-
-            save_message(session_id, "user", user_query)
+            user_message_id = str(uuid.uuid4())
+            assistant_message_id = str(uuid.uuid4())
+            save_message(session_id, "user", user_query, user_message_id)
 
             # 1️⃣ SQL generation phase
-            yield safe_json_dumps({"type": "status", "message": "🧠 Generating SQL..."}) + "\n"
+            yield safe_json_dumps({"type": "status","message_id": assistant_message_id, "message": "🧠 Generating SQL..."}) + "\n"
 
             # Use existing SQL prompt builder with memory context
             sql_prompt = build_sql_generation_prompt(user_query, db_dialect,memory_context)
@@ -661,7 +662,8 @@ async def ask_stream(req: dict):
             save_message(
                 session_id,
                 "assistant",
-                f"SQL:\n{sql_text}\n\nSummary:\n{summary.strip()}"
+                f"SQL:\n{sql_text}\n\nSummary:\n{summary.strip()}",
+                assistant_message_id
             )
 
             # ✅ Final responses
@@ -757,3 +759,20 @@ def list_chats():
 def get_history(session_id: str):
     """Return chat message history."""
     return get_chat_history(session_id)
+
+# POST /chat/{session_id}/feedback
+@app.post("/chat/{session_id}/feedback")
+def update_feedback(session_id: str, payload: dict):
+    """
+    feedback ∈ {"approved", "disapproved"}
+    """
+    message_id = payload.get("message_id")
+    feedback = payload.get("feedback")
+    return update_chat_feedback(session_id, message_id, feedback)
+
+@app.delete("/chat/{session_id}/delete")
+def delete_chat_session(session_id: str):
+    """
+    Delete a chat session and all its messages.
+    """
+    return delete_session(session_id)

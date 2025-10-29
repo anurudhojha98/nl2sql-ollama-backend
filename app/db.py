@@ -100,6 +100,7 @@ def create_chat_session(session_name: str):
     sql = text("INSERT INTO chat_sessions (session_id, session_name) VALUES (:id, :name)")
     with get_engine().begin() as conn:
         conn.execute(sql, {"id": session_id, "name": session_name})
+        conn.commit()
     return session_id
 
 
@@ -110,17 +111,42 @@ def get_chat_sessions(limit=20):
         return [dict(r._mapping) for r in rows]
 
 
-def save_message(session_id: str, role: str, content: str):
-    sql = text("INSERT INTO chat_messages (session_id, role, content) VALUES (:sid, :role, :content)")
+def save_message(session_id: str, role: str, content: str, message_id: str):
+    sql = text("INSERT INTO chat_messages (message_id, session_id, role, content) VALUES (:message_id, :session_id, :role, :content)")
     with get_engine().begin() as conn:
-        conn.execute(sql, {"sid": session_id, "role": role, "content": content})
+        conn.execute(sql, {"session_id": session_id,"message_id": message_id, "role": role, "content": content})
+        conn.commit()
 
 
 def get_chat_history(session_id: str, limit=10):
     sql = text("""
-        SELECT role, content FROM chat_messages 
+        SELECT session_id, message_id, role, content FROM chat_messages 
         WHERE session_id = :sid ORDER BY created_at DESC LIMIT :limit
     """)
     with get_engine().connect() as conn:
         rows = conn.execute(sql, {"sid": session_id, "limit": limit}).fetchall()
         return [{"role": r.role, "content": r.content} for r in rows]
+    
+def update_chat_feedback(session_id: str, message_id: str, feedback: str):
+    """
+    feedback ∈ {"approved", "disapproved"}
+    """
+    with get_engine().connect() as conn:
+        conn.execute(
+            text("UPDATE chat_messages SET feedback = :feedback WHERE session_id = :session_id AND message_id = :message_id"),
+            {"feedback": feedback, "message_id": message_id, "session_id": session_id}
+        )
+        conn.commit()
+    return {"status": "ok", "feedback": feedback}
+
+def delete_session(session_id: str):
+    """
+    Delete a chat session and all its messages.
+    """
+    with get_engine().begin() as conn:
+        # Delete all messages belonging to the session
+        conn.execute(text("DELETE FROM chat_messages WHERE session_id = :sid"), {"sid": session_id})
+        # Delete the session itself
+        conn.execute(text("DELETE FROM chat_sessions WHERE session_id = :sid"), {"sid": session_id})
+        conn.commit()
+    return {"status": "ok", "session_id": session_id, "message": "Session deleted successfully"}
