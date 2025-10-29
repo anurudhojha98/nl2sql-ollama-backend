@@ -57,7 +57,7 @@ from app.db import get_schema_details
 # """
 #     return prompt
 # Enhanced SQL generation prompt
-def build_sql_generation_prompt(nl_query: str, db_dialect: str = "ansi_sql") -> str:
+def build_sql_generation_prompt1(nl_query: str, db_dialect: str = "ansi_sql") -> str:
     schema_info = get_schema_details()
     tables_hint = ""
     if schema_info:
@@ -83,7 +83,7 @@ Schema context:
 User request: {nl_query}
 """
     return prompt
-def build_summary_prompt(nl_query: str, sql: str, rows: List[Dict]) -> str:
+def build_summary_prompt1(nl_query: str, sql: str, rows: List[Dict]) -> str:
     """
     Ask the LLM to summarize results in concise, human-readable form.
     Provide up to (say) first 200 rows for summarization if dataset large.
@@ -103,3 +103,81 @@ First {min(len(sample_rows), 200)} rows (JSON):
 Provide a short summary (2-5 sentences) of the result: mention totals, top items, or key insights.
 """
     return prompt
+def build_sql_generation_prompt(
+    nl_query: str,
+    db_dialect: str = "ansi_sql",
+    memory_context: str = "",
+) -> str:
+    """
+    Build a rich prompt for generating SQL from natural language,
+    using schema info + conversation memory.
+    """
+    schema_info = get_schema_details()
+    tables_hint = ""
+    if schema_info:
+        tables_hint = "Tables and columns available:\n" + json.dumps(schema_info, indent=2) + "\n"
+
+    memory_hint = f"""
+Prior conversation context (for reference only):
+{memory_context}
+""" if memory_context else ""
+
+    prompt = f"""
+You are an expert SQL generator. Convert the user's natural language request into a single, syntactically correct SQL query.
+
+{memory_hint}
+
+Constraints:
+1. Output ONLY the SQL statement — no explanations, markdown, or comments.
+2. Use standard SQL syntax compatible with {db_dialect}.
+3. Add a reasonable LIMIT if many rows may be returned.
+4. Use the provided schema context only; do not make up table or column names.
+5. Correctly handle:
+   - LIKE patterns with '%' wildcards
+   - AND / OR logical conditions
+   - Numeric, string, and date comparisons
+   - Case-insensitive text matching when suitable
+6. Ensure the SQL runs cleanly on {db_dialect}.
+
+Schema context:
+{tables_hint}
+
+User request: {nl_query}
+"""
+    return prompt.strip()
+def build_summary_prompt(
+    nl_query: str,
+    sql: str,
+    rows: List[Dict],
+    memory_context: str = "",
+) -> str:
+    """
+    Build a context-aware summarization prompt for LLM,
+    using query, SQL, results, and prior conversation memory.
+    """
+    sample_rows = rows[:200]
+    memory_hint = f"""
+Prior conversation context:
+{memory_context}
+""" if memory_context else ""
+
+    prompt = f"""
+You are a helpful data assistant. Summarize the SQL query results clearly and concisely.
+
+{memory_hint}
+
+User request:
+{nl_query}
+
+SQL executed:
+{sql}
+
+First {min(len(sample_rows), 200)} rows (JSON):
+{json.dumps(sample_rows, default=str, indent=2)}
+
+Instructions:
+- Summarize key insights, totals, or top items.
+- Avoid restating the SQL.
+- Keep it brief: 2–5 sentences max.
+"""
+    return prompt.strip()

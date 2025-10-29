@@ -19,8 +19,8 @@ from app.schemas import (
     AskRequest, AskResponse
 )
 from app.ai import generate_text
-from app.db import execute_sql
-from app.utils import build_sql_generation_prompt, build_summary_prompt
+from app.db import execute_sql,  create_chat_session, save_message, get_chat_history,get_chat_sessions
+from app.utils import build_sql_generation_prompt,build_sql_generation_prompt1, build_summary_prompt,build_summary_prompt1
 import logging
 from fastapi.responses import StreamingResponse
 import json
@@ -33,7 +33,13 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="NL → SQL (Ollama) Backend")
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from typing import Optional
 
+class AskRequest(BaseModel):
+    query: str
+    db_dialect: Optional[str] = "mysql"
+    session_id: Optional[str] = None
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],  # or your frontend URL like ["http://localhost:5173"]
@@ -459,7 +465,7 @@ async def ask_stream(req: dict):
             # 1️⃣ Start with SQL generation
             yield safe_json_dumps({"type": "status", "message": "🧠 Generating SQL..."}) + "\n"
 
-            prompt = build_sql_generation_prompt(req["query"], req.get("db_dialect", "mysql"))
+            prompt = build_sql_generation_prompt1(req["query"], req.get("db_dialect", "mysql"))
             sql_text = ""
 
             # Stream from Ollama
@@ -515,7 +521,7 @@ async def ask_stream(req: dict):
             # 4️⃣ Summarization
             yield safe_json_dumps({"type": "status", "message": "🧾 Generating summary..."}) + "\n"
 
-            summary_prompt = build_summary_prompt(req["query"], sql_text, rows)
+            summary_prompt = build_summary_prompt1(req["query"], sql_text, rows)
             summary = ""
 
             with requests.post(
@@ -538,6 +544,127 @@ async def ask_stream(req: dict):
                     except json.JSONDecodeError:
                         continue
 
+            yield safe_json_dumps({"type": "summary", "message": summary.strip()}) + "\n"
+            yield safe_json_dumps({"type": "done", "message": "✅ Stream finished."}) + "\n"
+
+        except Exception as e:
+            yield safe_json_dumps({"type": "error", "message": str(e)}) + "\n"
+
+    return StreamingResponse(stream(), media_type="application/json")
+@app.post("/ask/stream/v4")
+async def ask_stream(req: dict):
+    """
+    Streams Ollama -> SQL -> DB -> Summary in real-time using requests,
+    with MySQL-based memory persistence and retrieval.
+    """
+
+    session_id = req.get("session_id")
+    user_query = req["query"]
+    db_dialect = req.get("db_dialect", "mysql")
+
+    def stream():
+        try:
+            # 🧠 0️⃣ Retrieve memory context
+            memory_context = ""
+            if session_id:
+                past_messages = get_chat_history(session_id, limit=10)
+                if past_messages:
+                    memory_context = "\n".join(
+                        [f"{m['role']}: {m['content']}" for m in past_messages]
+                    )
+
+            save_message(session_id, "user", user_query)
+
+            # 1️⃣ SQL generation phase
+            yield safe_json_dumps({"type": "status", "message": "🧠 Generating SQL..."}) + "\n"
+
+            # Use existing SQL prompt builder with memory context
+            sql_prompt = build_sql_generation_prompt(user_query, db_dialect,memory_context)
+
+            sql_text = ""
+            with requests.post(
+                OLLAMA_URL,
+                json={"model": OLLAMA_MODEL, "prompt": sql_prompt, "stream": True},
+                stream=True,
+                timeout=TIMEOUT,
+            ) as r:
+                for line in r.iter_lines():
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                        if "response" in data:
+                            chunk = data["response"]
+                            sql_text += chunk
+                            yield safe_json_dumps({"type": "partial_sql", "data": chunk}) + "\n"
+                        if data.get("done"):
+                            break
+                    except json.JSONDecodeError:
+                        continue
+
+            sql_text = sql_text.strip()
+
+            # 🧹 Clean markdown / code block wrappers
+            match = re.search(r"```(?:sql)?\s*([\s\S]+?)\s*```", sql_text)
+            if match:
+                sql_text = match.group(1).strip()
+
+            sql_text = clean_sql(sql_text)
+
+            yield safe_json_dumps({"type": "sql", "data": sql_text}) + "\n"
+            yield safe_json_dumps({"type": "status", "message": "⚙️ Executing SQL on database..."}) + "\n"
+
+            # 2️⃣ Execute SQL query
+            try:
+                res = execute_sql(sql_text)
+                rows = res.get("rows", [])
+                cols = res.get("columns", [])
+                rowcount = res.get("rowcount", 0)
+                yield safe_json_dumps({
+                    "type": "data",
+                    "columns": cols,
+                    "rows": rows[:10],  # preview first 10 rows
+                    "rowcount": rowcount
+                }) + "\n"
+            except Exception as e:
+                yield safe_json_dumps({"type": "error", "message": f"SQL error: {str(e)}"}) + "\n"
+                return
+
+            # 3️⃣ Generate summary
+            yield safe_json_dumps({"type": "status", "message": "🧾 Generating summary..."}) + "\n"
+
+            # Use your existing summary builder
+            summary_prompt = build_summary_prompt(user_query, sql_text, rows, memory_context)
+
+            summary = ""
+            with requests.post(
+                OLLAMA_URL,
+                json={"model": OLLAMA_MODEL, "prompt": summary_prompt, "stream": True},
+                stream=True,
+                timeout=TIMEOUT,
+            ) as r:
+                for line in r.iter_lines():
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                        if "response" in data:
+                            chunk = data["response"]
+                            summary += chunk
+                            yield safe_json_dumps({"type": "partial_summary", "data": chunk}) + "\n"
+                        if data.get("done"):
+                            break
+                    except json.JSONDecodeError:
+                        continue
+
+            # 🧠 Save assistant response to memory
+            save_message(
+                session_id,
+                "assistant",
+                f"SQL:\n{sql_text}\n\nSummary:\n{summary.strip()}"
+            )
+
+            # ✅ Final responses
             yield safe_json_dumps({"type": "summary", "message": summary.strip()}) + "\n"
             yield safe_json_dumps({"type": "done", "message": "✅ Stream finished."}) + "\n"
 
@@ -611,3 +738,22 @@ def clean_sql(sql_text: str) -> str:
     if statements:
         sql_text = statements[0] + ";"
     return sql_text
+
+@app.post("/chat/new")
+def new_chat():
+    """Create a new chat session."""
+    session_name = f"Session-{str(len(get_chat_sessions())+1)}"
+    session_id = create_chat_session(session_name)
+    return {"session_id": session_id, "session_name": session_name}
+
+
+@app.get("/chat/list")
+def list_chats():
+    """Return recent chat sessions."""
+    return get_chat_sessions()
+
+
+@app.get("/chat/{session_id}/history")
+def get_history(session_id: str):
+    """Return chat message history."""
+    return get_chat_history(session_id)

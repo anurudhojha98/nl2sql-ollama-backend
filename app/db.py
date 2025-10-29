@@ -10,7 +10,7 @@ By default only read queries (SELECT / WITH / EXPLAIN / PRAGMA) are allowed.
 Set ALLOW_WRITE_SQL=true if you understand the risk and want to allow non-read statements.
 """
 
-import os
+import os, uuid
 from sqlalchemy import create_engine, text, inspect
 from sqlalchemy.engine import Engine
 from typing import List, Any, Dict
@@ -93,3 +93,34 @@ def get_schema_details(schema: str = None) -> Dict[str, list]:
         schema_info[table] = columns
 
     return schema_info
+
+# --- Chat session helper functions ---
+def create_chat_session(session_name: str):
+    session_id = str(uuid.uuid4())
+    sql = text("INSERT INTO chat_sessions (session_id, session_name) VALUES (:id, :name)")
+    with get_engine().begin() as conn:
+        conn.execute(sql, {"id": session_id, "name": session_name})
+    return session_id
+
+
+def get_chat_sessions(limit=20):
+    sql = text("SELECT session_id, session_name, created_at FROM chat_sessions ORDER BY created_at DESC LIMIT :limit")
+    with get_engine().connect() as conn:
+        rows = conn.execute(sql, {"limit": limit}).fetchall()
+        return [dict(r._mapping) for r in rows]
+
+
+def save_message(session_id: str, role: str, content: str):
+    sql = text("INSERT INTO chat_messages (session_id, role, content) VALUES (:sid, :role, :content)")
+    with get_engine().begin() as conn:
+        conn.execute(sql, {"sid": session_id, "role": role, "content": content})
+
+
+def get_chat_history(session_id: str, limit=10):
+    sql = text("""
+        SELECT role, content FROM chat_messages 
+        WHERE session_id = :sid ORDER BY created_at DESC LIMIT :limit
+    """)
+    with get_engine().connect() as conn:
+        rows = conn.execute(sql, {"sid": session_id, "limit": limit}).fetchall()
+        return [{"role": r.role, "content": r.content} for r in rows]
